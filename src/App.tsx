@@ -16,6 +16,7 @@ import type {
 } from './types/worldtrack.ts';
 import { formatRelativeTime } from './scene/geo.ts';
 import { formatUpdatedUtc } from './scene/feedHealth.ts';
+import { fetchDirectOverview } from './services/directTelemetry.ts';
 
 const SPOTLIGHT_DURATION_MS = 11_000;
 const IDLE_RESUME_MS = 18_000;
@@ -63,16 +64,28 @@ export default function App() {
     []
   );
 
-  // Self-healing live polling suitable for unattended 24/7 streaming
+  // Self-healing live polling suitable for unattended 24/7 streaming.
+  // Uses /api/overview when backed by server.ts; falls back to direct real
+  // public HTTPS APIs on static hosts (e.g., GitHub Pages).
   const fetchAll = useCallback(async (isManual = false) => {
     if (isManual) setRefreshing(true);
     try {
       const res = await fetch('/api/overview', { cache: 'no-store' });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = (await res.json()) as OverviewResponse;
-      setOverview(data);
+      const contentType = res.headers.get('content-type') ?? '';
+      if (res.ok && contentType.includes('application/json')) {
+        const data = (await res.json()) as OverviewResponse;
+        setOverview(data);
+        return;
+      }
+      const directData = await fetchDirectOverview();
+      setOverview(directData);
     } catch {
-      // Keep last verified live state silently during brief network blips
+      try {
+        const directData = await fetchDirectOverview();
+        setOverview(directData);
+      } catch {
+        // Keep last verified live state silently during brief network blips
+      }
     } finally {
       setLoading(false);
       setRefreshing(false);
