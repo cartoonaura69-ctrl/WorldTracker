@@ -1,0 +1,59 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Outfit", system-ui, sans-serif;
+  --font-sans: "IBM Plex Sans", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #03050a;
+    color: #f1f5f9;
+    font-family: var(--font-sans);
+  }
+}
+
+.wt-panel {
+  background-color: rgba(7, 11, 22, 0.78);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+}
+
+.wt-panel-subtle {
+  background-color: rgba(7, 11, 22, 0.66);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.wt-text-shadow {
+  text-shadow: 0 2px 16px rgba(0, 0, 0, 0.85);
+}
+
+/* Custom thin scrollbars inside drawer lists */
+.wt-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+.wt-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.wt-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 9999px;
+}
+.wt-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.42);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

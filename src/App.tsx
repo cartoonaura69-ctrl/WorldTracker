@@ -1,0 +1,584 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Eye } from 'lucide-react';
+import EarthGlobe, { type CameraTargetRequest } from './scene/EarthGlobe.tsx';
+import BroadcastHeader from './components/BroadcastHeader.tsx';
+import LeftIntelRail from './components/LeftIntelRail.tsx';
+import RightIntelRail from './components/RightIntelRail.tsx';
+import SpotlightBanner from './components/SpotlightBanner.tsx';
+import type {
+  ActiveFocusFilter,
+  BroadcastSpotlight,
+  LayerVisibility,
+  OverviewResponse,
+  SatelliteLivePosition,
+  SelectedEntity,
+  TargetFocusMarker,
+} from './types/worldtrack.ts';
+import { formatRelativeTime } from './scene/geo.ts';
+import { formatUpdatedUtc } from './scene/feedHealth.ts';
+
+const SPOTLIGHT_DURATION_MS = 11_000;
+const IDLE_RESUME_MS = 18_000;
+const POLL_INTERVAL_MS = 45_000;
+
+export default function App() {
+  const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+
+  const [focusFilter, setFocusFilter] = useState<ActiveFocusFilter>('all');
+  const [layers, setLayers] = useState<LayerVisibility>({
+    flights: true,
+    satellites: true,
+    earthquakes: true,
+    weather: true,
+    clouds: true,
+    terminator: true,
+    atmosphere: true,
+    orbits: true,
+  });
+
+  // 24/7 fully automatic YouTube live broadcast mode ON by default
+  const [autoTour, setAutoTour] = useState(true);
+  const [tourPaused, setTourPaused] = useState(false);
+  const [cleanUi, setCleanUi] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  const [spotlightIndex, setSpotlightIndex] = useState(0);
+  const [spotlightProgress, setSpotlightProgress] = useState(0);
+
+  const [cameraRequest, setCameraRequest] = useState<CameraTargetRequest | null>(null);
+  const camReqCounter = useRef(1);
+  const idleResumeTimer = useRef<number | null>(null);
+
+  const [selectedEntity, setSelectedEntity] = useState<SelectedEntity | null>(null);
+  const [liveIss, setLiveIss] = useState<SatelliteLivePosition | null>(null);
+  const [liveSatCount, setLiveSatCount] = useState(0);
+
+  const flyTo = useCallback(
+    (lat: number, lon: number, distance = 3.25, followIss = false) => {
+      camReqCounter.current += 1;
+      setCameraRequest({ id: camReqCounter.current, lat, lon, distance, followIss });
+    },
+    []
+  );
+
+  // Self-healing live polling suitable for unattended 24/7 streaming
+  const fetchAll = useCallback(async (isManual = false) => {
+    if (isManual) setRefreshing(true);
+    try {
+      const res = await fetch('/api/overview', { cache: 'no-store' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as OverviewResponse;
+      setOverview(data);
+    } catch {
+      // Keep last verified live state silently during brief network blips
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchAll(false);
+    const id = window.setInterval(() => fetchAll(false), POLL_INTERVAL_MS);
+    return () => window.clearInterval(id);
+  }, [fetchAll]);
+
+  // Keep fullscreen status synchronized
+  useEffect(() => {
+    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  const toggleFullscreen = useCallback(async () => {
+    try {
+      if (!document.fullscreenElement) {
+        await document.documentElement.requestFullscreen();
+      } else {
+        await document.exitFullscreen();
+      }
+    } catch {
+      // Ignore if iframe disallows fullscreen
+    }
+  }, []);
+
+  // Build real, dynamically updated 24/7 broadcast spotlight playlist
+  const spotlights = useMemo<BroadcastSpotlight[]>(() => {
+    const items: BroadcastSpotlight[] = [];
+    const eqTotal = overview?.earthquakes.total ?? 0;
+    const flightTotal = overview?.flights.totalReported ?? 0;
+    const satTotal = liveSatCount || overview?.satellites.total || 0;
+    const evTotal = overview?.naturalEvents.total ?? 0;
+
+    // 1. Wide Global Overview
+    items.push({
+      id: 'global',
+      kind: 'global',
+      categoryLabel: 'Global Overview',
+      title: 'Planet Earth Live Monitor',
+      subtitle: 'All live telemetry layers active',
+      primaryMetricLabel: 'Live Feeds',
+      primaryMetricValue: `${[
+        overview?.earthquakes.meta.status === 'live',
+        overview?.flights.meta.status === 'live',
+        overview?.satellites.meta.status === 'live',
+        overview?.weather.meta.status === 'live',
+        overview?.naturalEvents.meta.status === 'live',
+      ].filter(Boolean).length} / 5`,
+      stats: [
+        { label: 'Aircraft', value: flightTotal > 0 ? flightTotal.toLocaleString() : '—' },
+        { label: 'Satellites', value: satTotal > 0 ? `${satTotal}` : '—' },
+        { label: 'Quakes 24h', value: eqTotal > 0 ? `${eqTotal}` : '—' },
+        { label: 'Last Updated', value: formatUpdatedUtc(overview?.serverTime) },
+      ],
+      source: 'USGS · ADSB.lol · adsb.fi · NORAD · Open-Meteo · NASA EONET',
+      lat: 20,
+      lon: -15,
+      distance: 4.18,
+      accentColor: '#38bdf8',
+      layerBias: 'all',
+    });
+
+    // 2. Live International Space Station Track
+    if (liveIss) {
+      items.push({
+        id: 'iss',
+        kind: 'satellite',
+        categoryLabel: 'Orbital Tracking · Live Pass',
+        title: 'International Space Station (ZARYA)',
+        subtitle: 'NORAD 25544 · Real-time SGP4 propagation',
+        primaryMetricLabel: 'Altitude',
+        primaryMetricValue: `${liveIss.altitudeKm.toFixed(1)} km`,
+        stats: [
+          { label: 'Velocity', value: `${liveIss.velocityKmh.toLocaleString()} km/h` },
+          { label: 'TLE Updated', value: formatUpdatedUtc(overview?.satellites.meta.updatedAt) },
+        ],
+        source: overview?.satellites.meta.source ?? 'NORAD TLE Catalog',
+        lat: liveIss.lat,
+        lon: liveIss.lon,
+        distance: 2.95,
+        accentColor: '#38bdf8',
+        followIss: true,
+        layerBias: 'all',
+      });
+    }
+
+    // 3. Strongest Real Earthquake in the past 24h
+    const strongestEq = overview?.earthquakes.strongest;
+    if (strongestEq) {
+      items.push({
+        id: `eq-${strongestEq.id}`,
+        kind: 'earthquake',
+        categoryLabel: 'Peak Seismic Activity (24h)',
+        title: strongestEq.place,
+        subtitle: strongestEq.tsunami ? 'Tsunami watch issued' : 'Strongest verified event',
+        primaryMetricLabel: 'Magnitude',
+        primaryMetricValue: `M ${strongestEq.magnitude.toFixed(1)}`,
+        stats: [
+          { label: 'Depth', value: `${strongestEq.depthKm.toFixed(1)} km` },
+          { label: 'Last Updated', value: formatUpdatedUtc(overview?.earthquakes.meta.updatedAt) },
+          { label: '24h Total', value: `${eqTotal}` },
+        ],
+        source: 'USGS Earthquake Hazards Program',
+        lat: strongestEq.lat,
+        lon: strongestEq.lon,
+        distance: 2.85,
+        accentColor: '#fb7185',
+        layerBias: 'all',
+      });
+    }
+
+    // 4. Up to 2 Real NASA EONET Natural Events (Cyclones, Volcanoes, Wildfires)
+    for (const ev of (overview?.naturalEvents.events ?? []).slice(0, 2)) {
+      const cat = ev.category.toLowerCase();
+      const accent = cat.includes('volcan')
+        ? '#f43f5e'
+        : cat.includes('storm')
+        ? '#2dd4bf'
+        : '#fb923c';
+      items.push({
+        id: `ev-${ev.id}`,
+        kind: 'event',
+        categoryLabel: `Active Natural Event · ${ev.category}`,
+        title: ev.title,
+        subtitle: 'Ongoing observation tracked from orbit',
+        primaryMetricLabel: 'Status',
+        primaryMetricValue: cat.includes('storm')
+          ? 'Active Storm'
+          : cat.includes('volcan')
+          ? 'Volcanic'
+          : 'Active',
+        stats: [
+          { label: 'Open Events', value: `${evTotal}` },
+          { label: 'Last Updated', value: formatUpdatedUtc(overview?.naturalEvents.meta.updatedAt) },
+        ],
+        source: 'NASA EONET Earth Observatory',
+        lat: ev.lat,
+        lon: ev.lon,
+        distance: 2.95,
+        accentColor: accent,
+        layerBias: 'all',
+      });
+    }
+
+    // 5. Real Fastest Live Airborne Flight (with explicit 12-corridor coverage note)
+    const fastestFlight = [...(overview?.flights.aircraft ?? [])]
+      .filter((a) => a.velocityMs > 120)
+      .sort((a, b) => b.velocityMs - a.velocityMs)[0];
+
+    if (fastestFlight) {
+      items.push({
+        id: `fl-${fastestFlight.icao24}`,
+        kind: 'flight',
+        categoryLabel: 'Flight Radar · 12 Global Corridors',
+        title: `${fastestFlight.callsign} — ${fastestFlight.country}`,
+        subtitle: '12 major corridors (250 nm each), not all worldwide flights',
+        primaryMetricLabel: 'Ground Speed',
+        primaryMetricValue: `${Math.round(fastestFlight.velocityMs * 3.6)} km/h`,
+        stats: [
+          { label: 'Altitude', value: `${(fastestFlight.altitudeM * 3.28084).toFixed(0)} ft` },
+          { label: 'Corridor Count', value: flightTotal.toLocaleString() },
+          { label: 'Last Updated', value: formatUpdatedUtc(overview?.flights.meta.updatedAt) },
+        ],
+        source: overview?.flights.meta.source ?? 'ADSB.lol & adsb.fi',
+        lat: fastestFlight.lat,
+        lon: fastestFlight.lon,
+        distance: 2.85,
+        accentColor: '#fbbf24',
+        layerBias: 'all',
+      });
+    }
+
+    // 6. Newest Recent USGS Earthquake (if distinct from strongest)
+    const newestEq = overview?.earthquakes.recent?.find(
+      (q) => !strongestEq || q.id !== strongestEq.id
+    );
+    if (newestEq) {
+      items.push({
+        id: `eq-${newestEq.id}`,
+        kind: 'earthquake',
+        categoryLabel: 'Latest Recorded Earthquake',
+        title: newestEq.place,
+        subtitle: 'Most recent verified seismic report',
+        primaryMetricLabel: 'Magnitude',
+        primaryMetricValue: `M ${newestEq.magnitude.toFixed(1)}`,
+        stats: [
+          { label: 'Depth', value: `${newestEq.depthKm.toFixed(1)} km` },
+          { label: 'Recorded', value: formatRelativeTime(newestEq.time) },
+          { label: 'Last Updated', value: formatUpdatedUtc(overview?.earthquakes.meta.updatedAt) },
+        ],
+        source: 'USGS Earthquake Hazards Program',
+        lat: newestEq.lat,
+        lon: newestEq.lon,
+        distance: 2.9,
+        accentColor: '#fb7185',
+        layerBias: 'all',
+      });
+    }
+
+    // 7. Windiest / Extreme Live Open-Meteo Weather Station
+    const stations = overview?.weather.stations ?? [];
+    if (stations.length > 0) {
+      const windiest = [...stations].sort((a, b) => b.windSpeedKmh - a.windSpeedKmh)[0];
+      items.push({
+        id: `wx-${windiest.id}`,
+        kind: 'weather',
+        categoryLabel: 'Global Weather Extreme · Highest Wind',
+        title: `${windiest.name}, ${windiest.country}`,
+        subtitle: windiest.condition,
+        primaryMetricLabel: 'Wind Speed',
+        primaryMetricValue: `${windiest.windSpeedKmh} km/h`,
+        stats: [
+          { label: 'Temp', value: `${windiest.temperatureC.toFixed(1)}°C` },
+          { label: 'Pressure', value: `${windiest.pressureHpa} hPa` },
+          { label: 'Last Updated', value: formatUpdatedUtc(overview?.weather.meta.updatedAt) },
+        ],
+        source: 'Open-Meteo Global Observations',
+        lat: windiest.lat,
+        lon: windiest.lon,
+        distance: 2.95,
+        accentColor: '#34d399',
+        layerBias: 'all',
+      });
+    }
+
+    return items;
+  }, [overview, liveIss, liveSatCount]);
+
+  const safeIndex = spotlightIndex % Math.max(1, spotlights.length);
+  const activeSpotlight = spotlights[safeIndex];
+
+  // Camera smoothly glides whenever spotlight advances while autoTour is running
+  useEffect(() => {
+    if (!autoTour || tourPaused || !activeSpotlight) return;
+    flyTo(
+      activeSpotlight.lat,
+      activeSpotlight.lon,
+      activeSpotlight.distance,
+      Boolean(activeSpotlight.followIss)
+    );
+  }, [safeIndex, autoTour, tourPaused]); // fire cleanly on chapter advance
+
+  // Automatic 24/7 spotlight progression loop
+  useEffect(() => {
+    if (!autoTour || tourPaused || spotlights.length <= 1) return;
+    let start = performance.now();
+    const id = window.setInterval(() => {
+      const pct = (performance.now() - start) / SPOTLIGHT_DURATION_MS;
+      if (pct >= 1) {
+        start = performance.now();
+        setSpotlightProgress(0);
+        setSpotlightIndex((prev) => (prev + 1) % spotlights.length);
+      } else {
+        setSpotlightProgress(pct);
+      }
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [autoTour, tourPaused, spotlights.length]);
+
+  // Pause gently on manual drag/zoom and automatically resume after 18s idle (ideal for 24/7 live!)
+  const handleUserInteract = useCallback(() => {
+    if (!autoTour) return;
+    setTourPaused(true);
+    if (idleResumeTimer.current) window.clearTimeout(idleResumeTimer.current);
+    idleResumeTimer.current = window.setTimeout(() => {
+      setTourPaused(false);
+    }, IDLE_RESUME_MS);
+  }, [autoTour]);
+
+  useEffect(() => {
+    return () => {
+      if (idleResumeTimer.current) window.clearTimeout(idleResumeTimer.current);
+    };
+  }, []);
+
+  const handleSelectFocus = useCallback((filter: ActiveFocusFilter) => {
+    setFocusFilter(filter);
+    setSelectedEntity(null);
+    setLayers((prev) => ({
+      ...prev,
+      flights: filter === 'all' || filter === 'flights',
+      satellites: filter === 'all' || filter === 'satellites',
+      earthquakes: filter === 'all' || filter === 'earthquakes',
+      weather: filter === 'all' || filter === 'weather',
+    }));
+  }, []);
+
+  const handleToggleLayer = useCallback((key: keyof LayerVisibility) => {
+    setLayers((prev) => ({ ...prev, [key]: !prev[key] }));
+  }, []);
+
+  const handleInspect = useCallback(
+    (
+      entity: SelectedEntity,
+      lat: number,
+      lon: number,
+      distance = 2.7,
+      followIss = false
+    ) => {
+      setSelectedEntity(entity);
+      flyTo(lat, lon, distance, followIss);
+      handleUserInteract();
+    },
+    [flyTo, handleUserInteract]
+  );
+
+  const handleJumpToSpotlight = useCallback(
+    (id: string) => {
+      const idx = spotlights.findIndex((s) => s.id === id);
+      if (idx >= 0) {
+        setSpotlightProgress(0);
+        setSpotlightIndex(idx);
+        const s = spotlights[idx];
+        flyTo(s.lat, s.lon, s.distance, Boolean(s.followIss));
+      }
+    },
+    [spotlights, flyTo]
+  );
+
+  // Target-lock beacon on 3D globe follows either user-selected item or active spotlight
+  const targetFocus = useMemo<TargetFocusMarker | null>(() => {
+    if (selectedEntity) {
+      if (selectedEntity.kind === 'earthquake') {
+        return { lat: selectedEntity.data.lat, lon: selectedEntity.data.lon, color: '#fb7185' };
+      }
+      if (selectedEntity.kind === 'flight') {
+        return { lat: selectedEntity.data.lat, lon: selectedEntity.data.lon, color: '#fbbf24' };
+      }
+      if (selectedEntity.kind === 'satellite') {
+        return {
+          lat: selectedEntity.data.lat,
+          lon: selectedEntity.data.lon,
+          color: '#38bdf8',
+          followIss: selectedEntity.data.noradId === '25544',
+        };
+      }
+      if (selectedEntity.kind === 'weather') {
+        return { lat: selectedEntity.data.lat, lon: selectedEntity.data.lon, color: '#34d399' };
+      }
+      return { lat: selectedEntity.data.lat, lon: selectedEntity.data.lon, color: '#2dd4bf' };
+    }
+
+    if (!activeSpotlight || activeSpotlight.kind === 'global') return null;
+    return {
+      lat: activeSpotlight.lat,
+      lon: activeSpotlight.lon,
+      color: activeSpotlight.accentColor,
+      followIss: activeSpotlight.followIss,
+    };
+  }, [selectedEntity, activeSpotlight]);
+
+  // Keyboard shortcuts for creators & streamers
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+
+      if (e.code === 'KeyF') {
+        toggleFullscreen();
+      } else if (e.code === 'KeyH') {
+        setCleanUi((prev) => !prev);
+      } else if (e.code === 'Space') {
+        e.preventDefault();
+        setTourPaused((prev) => !prev);
+      } else if (e.code === 'ArrowRight') {
+        setSpotlightProgress(0);
+        setSpotlightIndex((prev) => (prev + 1) % spotlights.length);
+      } else if (e.code === 'ArrowLeft') {
+        setSpotlightProgress(0);
+        setSpotlightIndex((prev) => (prev - 1 + spotlights.length) % spotlights.length);
+      } else if (e.code === 'KeyR') {
+        setSpotlightProgress(0);
+        setSpotlightIndex(0);
+        setSelectedEntity(null);
+        flyTo(20, -15, 4.18, false);
+      } else if (e.code === 'Escape') {
+        if (selectedEntity) setSelectedEntity(null);
+        else if (cleanUi) setCleanUi(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [cleanUi, flyTo, selectedEntity, spotlights.length, toggleFullscreen]);
+
+  return (
+    <main className="relative h-screen w-screen overflow-hidden bg-[#010205] select-none">
+      {/* Full-Viewport Cinematic 3D Earth */}
+      <EarthGlobe
+        earthquakes={overview?.earthquakes.events ?? []}
+        aircraft={overview?.flights.aircraft ?? []}
+        satellites={overview?.satellites.satellites ?? []}
+        weatherStations={overview?.weather.stations ?? []}
+        naturalEvents={overview?.naturalEvents.events ?? []}
+        layers={layers}
+        focusFilter={focusFilter}
+        autoRotate={!tourPaused || !autoTour}
+        cinematicMode={autoTour}
+        cameraRequest={cameraRequest}
+        targetFocus={targetFocus}
+        onSelectEntity={(ent) => {
+          setSelectedEntity(ent);
+          if (ent) handleUserInteract();
+        }}
+        onUserInteract={handleUserInteract}
+        onIssUpdate={setLiveIss}
+        onSatCountUpdate={setLiveSatCount}
+      />
+
+      {/* Subtle cinematic vignette */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0 z-[5]"
+        style={{
+          background:
+            'radial-gradient(circle at 50% 48%, rgba(3,5,10,0) 54%, rgba(3,5,10,0.52) 100%)',
+        }}
+      />
+
+      {/* Full 24/7 Broadcast Intelligence Interface */}
+      {!cleanUi && (
+        <>
+          <BroadcastHeader
+            focusFilter={focusFilter}
+            onSelectFocus={handleSelectFocus}
+            autoTour={autoTour}
+            onToggleAutoTour={() => {
+              setAutoTour((prev) => {
+                const next = !prev;
+                if (next) setTourPaused(false);
+                return next;
+              });
+            }}
+            isFullscreen={isFullscreen}
+            onToggleFullscreen={toggleFullscreen}
+            onHideUi={() => setCleanUi(true)}
+            refreshing={refreshing}
+            onRefresh={() => fetchAll(true)}
+          />
+
+          <LeftIntelRail
+            overview={overview}
+            liveSatCount={liveSatCount}
+            loading={loading}
+            focusFilter={focusFilter}
+            onSelectFocus={handleSelectFocus}
+            onInspect={handleInspect}
+          />
+
+          <RightIntelRail
+            overview={overview}
+            iss={liveIss}
+            activeSpotlightId={activeSpotlight?.id ?? null}
+            selected={selectedEntity}
+            onClearSelection={() => setSelectedEntity(null)}
+            onJumpToSpotlight={handleJumpToSpotlight}
+            onInspect={handleInspect}
+          />
+
+          {activeSpotlight && (
+            <SpotlightBanner
+              spotlight={activeSpotlight}
+              index={safeIndex}
+              total={spotlights.length}
+              progress={spotlightProgress}
+              paused={!autoTour || tourPaused}
+              onTogglePause={() => {
+                if (!autoTour) {
+                  setAutoTour(true);
+                  setTourPaused(false);
+                } else {
+                  setTourPaused((prev) => !prev);
+                }
+              }}
+              onPrev={() => {
+                setSpotlightProgress(0);
+                setSpotlightIndex((prev) => (prev - 1 + spotlights.length) % spotlights.length);
+              }}
+              onNext={() => {
+                setSpotlightProgress(0);
+                setSpotlightIndex((prev) => (prev + 1) % spotlights.length);
+              }}
+              layers={layers}
+              onToggleLayer={handleToggleLayer}
+            />
+          )}
+        </>
+      )}
+
+      {/* Clean UI Restore Control */}
+      {cleanUi && (
+        <button
+          type="button"
+          onClick={() => setCleanUi(false)}
+          title="Restore interface (H)"
+          className="fixed right-6 top-6 z-30 wt-panel flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-medium text-slate-200 hover:text-white transition-colors cursor-pointer"
+        >
+          <Eye className="h-3.5 w-3.5" />
+          <span>Show UI</span>
+        </button>
+      )}
+    </main>
+  );
+}

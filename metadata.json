@@ -1,0 +1,6 @@
+{
+  "name": "WORLDTRACK",
+  "description": "A cinematic 3D global intelligence and live telemetry monitoring dashboard optimized for 16:9 YouTube screen recordings.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
