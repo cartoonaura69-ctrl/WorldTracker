@@ -5,16 +5,23 @@ import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import type {
   AircraftRecord,
+  AsteroidsResponse,
+  AstronautRecord,
+  CrewInSpaceResponse,
   EarthquakeEvent,
   EarthquakesResponse,
   FeedMeta,
   FlightsResponse,
+  LaunchesResponse,
   NaturalEvent,
   NaturalEventsResponse,
+  NearEarthAsteroid,
   OverviewResponse,
+  RocketLaunch,
   SatelliteCategory,
   SatellitesResponse,
   SatelliteTle,
+  SpaceWeatherData,
   WeatherResponse,
   WeatherStation,
 } from './src/types/worldtrack.ts';
@@ -37,6 +44,10 @@ const caches: {
   satellites?: CacheEntry<SatellitesResponse>;
   weather?: CacheEntry<WeatherResponse>;
   naturalEvents?: CacheEntry<NaturalEventsResponse>;
+  spaceWeather?: CacheEntry<SpaceWeatherData>;
+  asteroids?: CacheEntry<AsteroidsResponse>;
+  launches?: CacheEntry<LaunchesResponse>;
+  crew?: CacheEntry<CrewInSpaceResponse>;
 } = {};
 
 const inFlight = new Map<string, Promise<unknown>>();
@@ -970,14 +981,307 @@ async function startServer() {
     res.json(await getNaturalEvents());
   });
 
+function classifyKpStorm(kp: number): string {
+  if (kp >= 8.67) return 'G5 Extreme';
+  if (kp >= 7.67) return 'G4 Severe';
+  if (kp >= 6.67) return 'G3 Strong';
+  if (kp >= 5.67) return 'G2 Moderate';
+  if (kp >= 4.67) return 'G1 Minor';
+  if (kp >= 3.67) return 'Active';
+  return 'G0 Quiet';
+}
+
+function classifyXrayFlux(flux: number | null): string {
+  if (!flux || !Number.isFinite(flux) || flux <= 0) return '—';
+  if (flux >= 1e-4) return `X${(flux / 1e-4).toFixed(1)}`;
+  if (flux >= 1e-5) return `M${(flux / 1e-5).toFixed(1)}`;
+  if (flux >= 1e-6) return `C${(flux / 1e-6).toFixed(1)}`;
+  if (flux >= 1e-7) return `B${(flux / 1e-7).toFixed(1)}`;
+  return `A${(flux / 1e-8).toFixed(1)}`;
+}
+
+async function getSpaceWeather(): Promise<SpaceWeatherData> {
+  if (isFresh(caches.spaceWeather)) return caches.spaceWeather.data;
+  return runSingleFlight('spaceWeather', async () => {
+    const [kpRes, windRes, magRes, xrayRes] = await Promise.allSettled([
+      fetchJson('https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json', 8000),
+      fetchJson('https://services.swpc.noaa.gov/products/summary/solar-wind-speed.json', 8000),
+      fetchJson('https://services.swpc.noaa.gov/products/summary/solar-wind-mag-field.json', 8000),
+      fetchJson('https://services.swpc.noaa.gov/json/goes/primary/xrays-6-hour.json', 8000),
+    ]);
+
+    let kpIndex = NaN;
+    let observedAt: string | null = null;
+    let solarWindSpeedKms: number | null = null;
+    let imfBtNt: number | null = null;
+    let imfBzNt: number | null = null;
+    let xrayFlux: number | null = null;
+
+    if (kpRes.status === 'fulfilled' && Array.isArray(kpRes.value.data) && kpRes.value.data.length > 0) {
+      const last = kpRes.value.data[kpRes.value.data.length - 1] as { Kp?: number | string; time_tag?: string };
+      const val = Number(last?.Kp);
+      if (Number.isFinite(val)) {
+        kpIndex = Number(val.toFixed(2));
+        if (typeof last.time_tag === 'string') observedAt = last.time_tag;
+      }
+    }
+
+    if (windRes.status === 'fulfilled' && Array.isArray(windRes.value.data) && windRes.value.data.length > 0) {
+      const entry = windRes.value.data[0] as { proton_speed?: number | string; time_tag?: string };
+      const sp = Number(entry?.proton_speed);
+      if (Number.isFinite(sp) && sp > 0) {
+        solarWindSpeedKms = Math.round(sp);
+        if (!observedAt && typeof entry.time_tag === 'string') observedAt = entry.time_tag;
+      }
+    }
+
+    if (magRes.status === 'fulfilled' && Array.isArray(magRes.value.data) && magRes.value.data.length > 0) {
+      const entry = magRes.value.data[0] as { bt?: number | string; bz_gsm?: number | string };
+      const bt = Number(entry?.bt);
+      const bz = Number(entry?.bz_gsm);
+      if (Number.isFinite(bt)) imfBtNt = Number(bt.toFixed(1));
+      if (Number.isFinite(bz)) imfBzNt = Number(bz.toFixed(1));
+    }
+
+    if (xrayRes.status === 'fulfilled' && Array.isArray(xrayRes.value.data) && xrayRes.value.data.length > 0) {
+      const list = xrayRes.value.data as Array<{ energy?: string; flux?: number }>;
+      for (let i = list.length - 1; i >= 0; i--) {
+        const row = list[i];
+        if (row.energy === '0.1-0.8nm' && typeof row.flux === 'number' && Number.isFinite(row.flux)) {
+          xrayFlux = row.flux;
+          break;
+        }
+      }
+    }
+
+    const now = Date.now();
+    if (Number.isFinite(kpIndex) || solarWindSpeedKms !== null || xrayFlux !== null) {
+      const safeKp = Number.isFinite(kpIndex) ? kpIndex : 0;
+      const response: SpaceWeatherData = {
+        meta: { status: 'live', source: 'NOAA SWPC Space Weather', updatedAt: now },
+        kpIndex: safeKp,
+        stormLevel: classifyKpStorm(safeKp),
+        auroraVisible: safeKp >= 4.67,
+        solarWindSpeedKms,
+        imfBtNt,
+        imfBzNt,
+        xrayFlux,
+        xrayClass: classifyXrayFlux(xrayFlux),
+        observedAt,
+      };
+      caches.spaceWeather = { data: response, fetchedAt: now, ttlMs: 5 * 60_000 };
+      return response;
+    }
+
+    if (caches.spaceWeather) {
+      return {
+        ...caches.spaceWeather.data,
+        meta: { ...caches.spaceWeather.data.meta, status: 'cached' },
+      };
+    }
+
+    return {
+      meta: { status: 'unavailable', source: 'NOAA SWPC Space Weather', updatedAt: null },
+      kpIndex: 0,
+      stormLevel: 'Unknown',
+      auroraVisible: false,
+      solarWindSpeedKms: null,
+      imfBtNt: null,
+      imfBzNt: null,
+      xrayFlux: null,
+      xrayClass: '—',
+      observedAt: null,
+    };
+  });
+}
+
+async function getAsteroids(): Promise<AsteroidsResponse> {
+  if (isFresh(caches.asteroids)) return caches.asteroids.data;
+  return runSingleFlight('asteroids', async () => {
+    try {
+      const today = new Date().toISOString().slice(0, 10);
+      const url = `https://ssd-api.jpl.nasa.gov/cad.api?dist-max=0.05&date-min=${today}&date-max=%2B14&sort=dist&limit=10`;
+      const { status, data } = await fetchJson(url, 10000);
+      if (status !== 200 || !data || typeof data !== 'object') throw new Error(`CAD HTTP ${status}`);
+      const payload = data as { fields?: string[]; data?: string[][]; total?: number };
+      const fields = payload.fields ?? [];
+      const idx = (name: string) => fields.indexOf(name);
+      const iDes = idx('des');
+      const iCd = idx('cd');
+      const iDist = idx('dist');
+      const iVrel = idx('v_rel');
+      const iH = idx('h');
+
+      const objects: NearEarthAsteroid[] = [];
+      for (const row of payload.data ?? []) {
+        const distAu = Number(row[iDist]);
+        if (!Number.isFinite(distAu)) continue;
+        const distKm = Math.round(distAu * 149_597_870.7);
+        const ld = Number((distKm / 384_400).toFixed(2));
+        const velKmh = Math.round(Number(row[iVrel] ?? 0) * 3600);
+        const hMag = Number(row[iH]);
+        // Standard JPL approximate diameter from absolute magnitude H (albedo 0.14)
+        const dMid = Number.isFinite(hMag) ? (1329 / Math.sqrt(0.14)) * Math.pow(10, -0.2 * hMag) * 1000 : null;
+        const name = String(row[iDes] ?? 'NEO').trim();
+
+        objects.push({
+          id: `${name}-${row[iCd] ?? ''}`,
+          name,
+          approachTimeUtc: `${row[iCd] ?? today} UTC`,
+          distanceKm: distKm,
+          lunarDistances: ld,
+          velocityKmh: velKmh,
+          diameterMinM: dMid ? Math.max(1, Math.round(dMid * 0.6)) : null,
+          diameterMaxM: dMid ? Math.max(2, Math.round(dMid * 1.4)) : null,
+          hazardous: Number.isFinite(hMag) && hMag <= 22.0 && distAu <= 0.05,
+          url: `https://ssd.jpl.nasa.gov/tools/sbdb_lookup.html#/?sstr=${encodeURIComponent(name)}`,
+        });
+      }
+
+      const now = Date.now();
+      const response: AsteroidsResponse = {
+        meta: { status: 'live', source: 'NASA/JPL SBDB Close Approach', updatedAt: now },
+        totalToday: typeof payload.total === 'number' ? payload.total : objects.length,
+        closest: objects[0] ?? null,
+        objects,
+      };
+      caches.asteroids = { data: response, fetchedAt: now, ttlMs: 3 * 60 * 60_000 };
+      return response;
+    } catch {
+      if (caches.asteroids) {
+        return { ...caches.asteroids.data, meta: { ...caches.asteroids.data.meta, status: 'cached' } };
+      }
+      return {
+        meta: { status: 'unavailable', source: 'NASA/JPL SBDB Close Approach', updatedAt: null },
+        totalToday: 0,
+        closest: null,
+        objects: [],
+      };
+    }
+  });
+}
+
+async function getLaunches(): Promise<LaunchesResponse> {
+  if (isFresh(caches.launches)) return caches.launches.data;
+  return runSingleFlight('launches', async () => {
+    try {
+      const nowIso = new Date(Date.now() - 10 * 60_000).toISOString();
+      const url = `https://ll.thespacedevs.com/2.2.0/launch/upcoming/?limit=6&mode=detailed&net__gte=${encodeURIComponent(nowIso)}`;
+      const { status, data } = await fetchJson(url, 10000);
+      if (status !== 200 || !data || typeof data !== 'object') throw new Error(`LL2 HTTP ${status}`);
+      const payload = data as {
+        results?: Array<{
+          id?: string;
+          name?: string;
+          net?: string;
+          status?: { abbrev?: string; name?: string };
+          launch_service_provider?: { name?: string };
+          pad?: { name?: string; latitude?: string | number; longitude?: string | number; location?: { name?: string } };
+          url?: string;
+        }>;
+      };
+      const launches: RocketLaunch[] = [];
+      for (const r of payload.results ?? []) {
+        const lat = Number(r.pad?.latitude);
+        const lon = Number(r.pad?.longitude);
+        if (!r.net || !Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+        launches.push({
+          id: String(r.id ?? r.name),
+          name: String(r.name ?? 'Upcoming Launch'),
+          provider: String(r.launch_service_provider?.name ?? 'Space Agency'),
+          status: String(r.status?.abbrev ?? r.status?.name ?? 'Scheduled'),
+          net: String(r.net),
+          padName: String(r.pad?.name ?? 'Launch Complex'),
+          locationName: String(r.pad?.location?.name ?? 'Launch Site'),
+          lat,
+          lon,
+          url: typeof r.url === 'string' && r.url.startsWith('https://') ? r.url : 'https://thespacedevs.com/',
+        });
+      }
+      const now = Date.now();
+      const response: LaunchesResponse = {
+        meta: { status: launches.length > 0 ? 'live' : 'unavailable', source: 'Launch Library 2 (Space Devs)', updatedAt: now },
+        nextLaunch: launches[0] ?? null,
+        launches,
+      };
+      caches.launches = { data: response, fetchedAt: now, ttlMs: 30 * 60_000 };
+      return response;
+    } catch {
+      if (caches.launches) {
+        return { ...caches.launches.data, meta: { ...caches.launches.data.meta, status: 'cached' } };
+      }
+      return {
+        meta: { status: 'unavailable', source: 'Launch Library 2 (Space Devs)', updatedAt: null },
+        nextLaunch: null,
+        launches: [],
+      };
+    }
+  });
+}
+
+async function getCrewInSpace(): Promise<CrewInSpaceResponse> {
+  if (isFresh(caches.crew)) return caches.crew.data;
+  return runSingleFlight('crew', async () => {
+    try {
+      const { status, data } = await fetchJson(
+        'https://ll.thespacedevs.com/2.2.0/astronaut/?in_space=true&limit=25&mode=list',
+        10000
+      );
+      if (status !== 200 || !data || typeof data !== 'object') throw new Error(`LL2 crew HTTP ${status}`);
+      const payload = data as {
+        count?: number;
+        results?: Array<{ id?: number | string; name?: string; agency?: string | { name?: string }; nationality?: string }>;
+      };
+      const crew: AstronautRecord[] = (payload.results ?? []).map((a) => ({
+        id: String(a.id ?? a.name),
+        name: String(a.name ?? 'Astronaut'),
+        agency: typeof a.agency === 'string' ? a.agency : String(a.agency?.name ?? 'International Crew'),
+        nationality: String(a.nationality ?? '—'),
+      }));
+      const total = typeof payload.count === 'number' && payload.count > 0 ? payload.count : crew.length;
+      const now = Date.now();
+      const response: CrewInSpaceResponse = {
+        meta: { status: total > 0 ? 'live' : 'unavailable', source: 'Launch Library 2 Crew Roster', updatedAt: now },
+        total,
+        crew,
+      };
+      caches.crew = { data: response, fetchedAt: now, ttlMs: 6 * 60 * 60_000 };
+      return response;
+    } catch {
+      if (caches.crew) {
+        return { ...caches.crew.data, meta: { ...caches.crew.data.meta, status: 'cached' } };
+      }
+      return {
+        meta: { status: 'unavailable', source: 'Launch Library 2 Crew Roster', updatedAt: null },
+        total: 0,
+        crew: [],
+      };
+    }
+  });
+}
+
   app.get('/api/overview', async (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
-    const [earthquakes, flights, satellites, weather, naturalEvents] = await Promise.all([
+    const [
+      earthquakes,
+      flights,
+      satellites,
+      weather,
+      naturalEvents,
+      spaceWeather,
+      asteroids,
+      launches,
+      crew,
+    ] = await Promise.all([
       getEarthquakes(),
       getFlights(),
       getSatellites(),
       getWeather(),
       getNaturalEvents(),
+      getSpaceWeather(),
+      getAsteroids(),
+      getLaunches(),
+      getCrewInSpace(),
     ]);
     const payload: OverviewResponse = {
       serverTime: Date.now(),
@@ -987,6 +1291,10 @@ async function startServer() {
       weather,
       naturalEvents,
       maritime: getMaritimeStatus(),
+      spaceWeather,
+      asteroids,
+      launches,
+      crew,
     };
     res.json(payload);
   });

@@ -8,6 +8,7 @@ import type {
 } from '../types/worldtrack.ts';
 import { formatUtcClock, formatUtcDate } from '../scene/geo.ts';
 import { evaluateFeedHealth } from '../scene/feedHealth.ts';
+import { computeAstronomicalSnapshot } from '../scene/ephemeris.ts';
 
 interface LeftIntelRailProps {
   overview: OverviewResponse | null;
@@ -69,18 +70,30 @@ export default function LeftIntelRail({
     };
   }, [overview?.weather.stations]);
 
+  const astro = useMemo(
+    () => computeAstronomicalSnapshot(now),
+    [now.getUTCMinutes(), now.getUTCHours(), now.getUTCDate()]
+  );
+
   // Unified telemetry health across every live source
-  const flightHealth = evaluateFeedHealth(overview?.flights.meta, nowMs, 150_000);
+  const flightStaleMs = overview?.flights.meta.source?.includes('sync') ? 25 * 60_000 : 150_000;
+  const flightHealth = evaluateFeedHealth(overview?.flights.meta, nowMs, flightStaleMs);
   const satHealth = evaluateFeedHealth(overview?.satellites.meta, nowMs, 6 * 60 * 60 * 1000 + 60_000);
   const eqHealth = evaluateFeedHealth(overview?.earthquakes.meta, nowMs, 180_000);
   const wxHealth = evaluateFeedHealth(overview?.weather.meta, nowMs, 15 * 60 * 1000);
   const evHealth = evaluateFeedHealth(overview?.naturalEvents.meta, nowMs, 10 * 60 * 1000);
+  const swHealth = evaluateFeedHealth(overview?.spaceWeather?.meta, nowMs, 15 * 60 * 1000);
+  const neoHealth = evaluateFeedHealth(overview?.asteroids?.meta, nowMs, 6 * 60 * 60 * 1000);
+  const launchHealth = evaluateFeedHealth(overview?.launches?.meta, nowMs, 60 * 60 * 1000);
   const maritimeHealth = evaluateFeedHealth(overview?.maritime, nowMs);
 
   const healthRows = [
     { name: 'USGS Quakes', source: 'earthquake.usgs.gov', info: eqHealth },
     { name: 'Open ADS-B', source: overview?.flights.meta.source ?? 'adsb.lol / adsb.fi', info: flightHealth },
     { name: 'NORAD TLE', source: 'SGP4 Ephemeris', info: satHealth },
+    { name: 'NOAA Space Wx', source: 'services.swpc.noaa.gov', info: swHealth },
+    { name: 'NASA NEO / JPL', source: 'Close Approach Data', info: neoHealth },
+    { name: 'Launch Lib 2', source: 'thespacedevs.com', info: launchHealth },
     { name: 'Open-Meteo', source: '25 global stations', info: wxHealth },
     { name: 'NASA EONET', source: 'eonet.gsfc.nasa.gov', info: evHealth },
     { name: 'Maritime AIS', source: 'No key connected', info: maritimeHealth },
@@ -104,6 +117,22 @@ export default function LeftIntelRail({
         </div>
         <div className="mt-0.5 font-mono text-[24px] font-semibold tracking-tight text-white tabular-nums leading-none">
           {formatUtcClock(now)}
+        </div>
+        <div className="mt-1.5 pt-1.5 border-t border-white/8 flex items-center justify-between gap-2 text-[10px] text-slate-300">
+          <span className="truncate">
+            {astro.lunarPhaseEmoji} {astro.lunarPhaseName} · {astro.lunarIlluminationPct}%
+          </span>
+          <span className="font-mono text-slate-400 tabular-nums shrink-0">
+            JD {astro.julianDate.toFixed(1)}
+          </span>
+        </div>
+        <div className="mt-0.5 flex items-center justify-between gap-2 text-[9px] text-slate-400">
+          <span>
+            ☉ {astro.sunZodiacTropical} · ☽ {astro.moonZodiacTropical}
+          </span>
+          <span className="font-mono tabular-nums">
+            Noon {astro.subsolarLat.toFixed(0)}°, {astro.subsolarLon.toFixed(0)}°
+          </span>
         </div>
       </div>
 

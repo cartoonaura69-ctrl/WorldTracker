@@ -1,0 +1,44 @@
+name: Update Live Flights Snapshot
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: live-flights-snapshot
+  cancel-in-progress: true
+
+jobs:
+  sync-flights:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/fetch-flights.mjs
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Fetch real ADS-B corridors
+        run: node scripts/fetch-flights.mjs /tmp/flights.json
+
+      - name: Publish snapshot to live-data branch
+        run: |
+          mkdir -p /tmp/live-data
+          cp /tmp/flights.json /tmp/live-data/flights.json
+          cd /tmp/live-data
+          git init -b live-data
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add flights.json
+          git commit -m "chore(data): update live ADS-B snapshot"
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git push --force origin live-data

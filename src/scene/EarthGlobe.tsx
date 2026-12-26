@@ -12,6 +12,7 @@ import type {
   EarthquakeEvent,
   LayerVisibility,
   NaturalEvent,
+  RocketLaunch,
   SatelliteLivePosition,
   SatelliteTle,
   SelectedEntity,
@@ -57,7 +58,61 @@ interface EarthGlobeProps {
   onUserInteract?: () => void;
   onIssUpdate?: (iss: SatelliteLivePosition | null) => void;
   onSatCountUpdate?: (count: number) => void;
+  kpIndex?: number;
+  nextLaunch?: RocketLaunch | null;
 }
+
+const AURORA_VERTEX_SHADER = /* glsl */ `
+  varying vec3 vLocalDir;
+  varying vec3 vWorldNormal;
+  varying vec3 vWorldPos;
+
+  void main() {
+    vLocalDir = normalize(position);
+    vec4 wp = modelMatrix * vec4(position, 1.0);
+    vWorldPos = wp.xyz;
+    vWorldNormal = normalize(mat3(modelMatrix) * normal);
+    gl_Position = projectionMatrix * viewMatrix * wp;
+  }
+`;
+
+// Real-data-driven polar auroral oval shader (intensity & latitude expand with NOAA Kp index)
+const AURORA_FRAGMENT_SHADER = /* glsl */ `
+  uniform float uTime;
+  uniform float uKp;
+  uniform float uEnabled;
+  varying vec3 vLocalDir;
+  varying vec3 vWorldNormal;
+  varying vec3 vWorldPos;
+
+  void main() {
+    float absLat = abs(vLocalDir.y);
+    // Oval expands southward as geomagnetic storm Kp rises (0..9)
+    float ovalCenter = mix(0.945, 0.855, clamp(uKp / 8.0, 0.0, 1.0));
+    float ovalWidth = mix(0.028, 0.072, clamp(uKp / 7.5, 0.0, 1.0));
+    float band = exp(-pow((absLat - ovalCenter) / ovalWidth, 2.0));
+
+    float lon = atan(vLocalDir.z, vLocalDir.x);
+    float curtain = 0.5 + 0.5 * sin(lon * 9.0 + uTime * 0.6 + sin(lon * 4.0 - uTime * 0.35) * 1.4);
+    float fine = 0.5 + 0.5 * sin(lon * 23.0 - uTime * 1.15);
+    float rays = mix(0.45, 1.0, curtain) * mix(0.7, 1.0, fine);
+
+    // Subtle visibility even during quiet Kp, vivid emerald/violet during G1-G5 storms
+    float kpStrength = mix(0.16, 0.92, clamp((uKp - 1.0) / 5.5, 0.0, 1.0));
+    float alpha = band * rays * kpStrength * uEnabled;
+    if (alpha < 0.01) discard;
+
+    vec3 emerald = vec3(0.08, 0.95, 0.62);
+    vec3 violet = vec3(0.56, 0.24, 0.96);
+    float hMix = smoothstep(ovalCenter - ovalWidth * 0.5, ovalCenter + ovalWidth * 0.85, absLat);
+    vec3 color = mix(emerald, violet, hMix * 0.62);
+
+    vec3 N = normalize(vWorldNormal);
+    vec3 V = normalize(cameraPosition - vWorldPos);
+    float edgeFade = pow(clamp(1.0 - abs(dot(N, V)), 0.0, 1.0), 0.75);
+    gl_FragColor = vec4(color * (0.75 + edgeFade * 0.85), alpha * (0.65 + edgeFade * 0.35));
+  }
+`;
 
 const EARTH_VERTEX_SHADER = /* glsl */ `
   varying vec2 vUv;
@@ -576,6 +631,8 @@ export default function EarthGlobe({
   onUserInteract,
   onIssUpdate,
   onSatCountUpdate,
+  kpIndex = 0,
+  nextLaunch = null,
 }: EarthGlobeProps) {
   const mountRef = useRef<HTMLDivElement>(null);
   const [contextLost, setContextLost] = useState(false);
@@ -596,6 +653,8 @@ export default function EarthGlobe({
     onUserInteract,
     onIssUpdate,
     onSatCountUpdate,
+    kpIndex,
+    nextLaunch,
   });
   propsRef.current = {
     earthquakes,
@@ -613,6 +672,8 @@ export default function EarthGlobe({
     onUserInteract,
     onIssUpdate,
     onSatCountUpdate,
+    kpIndex,
+    nextLaunch,
   };
 
   const dataVersionRef = useRef({ eq: 0, fl: 0, sat: 0, wx: 0, ev: 0, camId: 0 });
@@ -622,6 +683,7 @@ export default function EarthGlobe({
     rebuildSatellites?: () => void;
     rebuildWeather?: () => void;
     rebuildEvents?: () => void;
+    rebuildLaunch?: () => void;
     applyCameraRequest?: (req: CameraTargetRequest) => void;
   }>({});
 
@@ -649,6 +711,10 @@ export default function EarthGlobe({
     dataVersionRef.current.ev += 1;
     sceneRefs.current.rebuildEvents?.();
   }, [naturalEvents]);
+
+  useEffect(() => {
+    sceneRefs.current.rebuildLaunch?.();
+  }, [nextLaunch]);
 
   useEffect(() => {
     if (cameraRequest && cameraRequest.id !== dataVersionRef.current.camId) {
@@ -835,6 +901,25 @@ export default function EarthGlobe({
     outerAtmoMesh.renderOrder = 4;
     scene.add(outerAtmoMesh);
 
+    // Real-data-driven Aurora Borealis & Australis shell
+    const auroraGeo = new THREE.SphereGeometry(EARTH_RADIUS * 1.028, 72, 48);
+    const auroraMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uKp: { value: propsRef.current.kpIndex ?? 0 },
+        uEnabled: { value: 1.0 },
+      },
+      vertexShader: AURORA_VERTEX_SHADER,
+      fragmentShader: AURORA_FRAGMENT_SHADER,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.FrontSide,
+    });
+    const auroraMesh = new THREE.Mesh(auroraGeo, auroraMat);
+    auroraMesh.renderOrder = 5;
+    scene.add(auroraMesh);
+
     // Live data overlay groups
     const earthquakesGroup = new THREE.Group();
     const flightsGroup = new THREE.Group();
@@ -842,13 +927,15 @@ export default function EarthGlobe({
     const orbitsGroup = new THREE.Group();
     const weatherGroup = new THREE.Group();
     const eventsGroup = new THREE.Group();
+    const launchGroup = new THREE.Group();
     scene.add(
       earthquakesGroup,
       flightsGroup,
       orbitsGroup,
       satellitesGroup,
       weatherGroup,
-      eventsGroup
+      eventsGroup,
+      launchGroup
     );
 
     const pickTargets: THREE.Object3D[] = [];
@@ -1249,11 +1336,58 @@ export default function EarthGlobe({
       }
     };
 
+    const rebuildLaunch = () => {
+      clearGroup(launchGroup);
+      const launch = propsRef.current.nextLaunch;
+      if (!launch) return;
+      const pos = latLonToVector3(launch.lat, launch.lon, EARTH_RADIUS + 0.022);
+      const topPos = latLonToVector3(launch.lat, launch.lon, EARTH_RADIUS + 0.14);
+
+      const beacon = new THREE.Mesh(
+        sharedDiamondGeo,
+        new THREE.MeshBasicMaterial({ color: 0xfb923c, transparent: true, opacity: 0.96 })
+      );
+      beacon.userData.sharedGeometry = true;
+      beacon.position.copy(pos);
+      beacon.scale.setScalar(0.014);
+      beacon.lookAt(0, 0, 0);
+      registerPick(beacon, { kind: 'launch', data: launch });
+      launchGroup.add(beacon);
+
+      const spireGeo = new THREE.BufferGeometry().setFromPoints([pos, topPos]);
+      const spire = new THREE.Line(
+        spireGeo,
+        new THREE.LineBasicMaterial({
+          color: 0xfdba74,
+          transparent: true,
+          opacity: 0.72,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        })
+      );
+      launchGroup.add(spire);
+
+      const halo = new THREE.Sprite(
+        new THREE.SpriteMaterial({
+          map: glowSprite,
+          color: 0xfb923c,
+          transparent: true,
+          opacity: 0.78,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        })
+      );
+      halo.position.copy(pos);
+      halo.scale.set(0.06, 0.06, 1);
+      launchGroup.add(halo);
+    };
+
     rebuildQuakes();
     rebuildFlights();
     rebuildSatellites();
     rebuildWeather();
     rebuildEvents();
+    rebuildLaunch();
 
     const camTransition = {
       targetPos: camera.position.clone(),
@@ -1285,6 +1419,7 @@ export default function EarthGlobe({
       rebuildSatellites,
       rebuildWeather,
       rebuildEvents,
+      rebuildLaunch,
       applyCameraRequest,
     };
 
@@ -1424,6 +1559,9 @@ export default function EarthGlobe({
       cloudMesh.visible = l.clouds;
       innerAtmoMesh.visible = l.atmosphere;
       outerAtmoMesh.visible = l.atmosphere;
+      auroraMesh.visible = l.atmosphere;
+      auroraMat.uniforms.uTime.value = nowPerf * 0.001;
+      auroraMat.uniforms.uKp.value = propsRef.current.kpIndex ?? 0;
 
       const termFloat = l.terminator ? 1.0 : 0.0;
       const atmoFloat = l.atmosphere ? 1.0 : 0.0;
@@ -1565,6 +1703,7 @@ export default function EarthGlobe({
       clearGroup(orbitsGroup);
       clearGroup(weatherGroup);
       clearGroup(eventsGroup);
+      clearGroup(launchGroup);
       clearGroup(targetLock.group);
       issFootprint.geometry.dispose();
       (issFootprint.material as THREE.Material).dispose();
@@ -1580,6 +1719,8 @@ export default function EarthGlobe({
       innerAtmoMat.dispose();
       outerAtmoGeo.dispose();
       outerAtmoMat.dispose();
+      auroraGeo.dispose();
+      auroraMat.dispose();
       stars.geometry.dispose();
       (stars.material as THREE.Material).dispose();
       dayMap.dispose();

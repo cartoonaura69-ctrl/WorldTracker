@@ -113,6 +113,86 @@ export interface NaturalEventsResponse {
   events: NaturalEvent[];
 }
 
+export interface SpaceWeatherData {
+  meta: FeedMeta;
+  kpIndex: number;
+  stormLevel: string; // G0 Quiet, G1 Minor, ... G5 Extreme
+  auroraVisible: boolean;
+  solarWindSpeedKms: number | null;
+  imfBtNt: number | null;
+  imfBzNt: number | null;
+  xrayFlux: number | null;
+  xrayClass: string; // A/B/C/M/X
+  observedAt: string | null;
+}
+
+export interface NearEarthAsteroid {
+  id: string;
+  name: string;
+  approachTimeUtc: string;
+  distanceKm: number;
+  lunarDistances: number;
+  velocityKmh: number;
+  diameterMinM: number | null;
+  diameterMaxM: number | null;
+  hazardous: boolean;
+  url: string;
+}
+
+export interface AsteroidsResponse {
+  meta: FeedMeta;
+  totalToday: number;
+  closest: NearEarthAsteroid | null;
+  objects: NearEarthAsteroid[];
+}
+
+export interface RocketLaunch {
+  id: string;
+  name: string;
+  provider: string;
+  status: string;
+  net: string; // ISO UTC launch time
+  padName: string;
+  locationName: string;
+  lat: number;
+  lon: number;
+  url: string;
+}
+
+export interface LaunchesResponse {
+  meta: FeedMeta;
+  nextLaunch: RocketLaunch | null;
+  launches: RocketLaunch[];
+}
+
+export interface AstronautRecord {
+  id: string;
+  name: string;
+  agency: string;
+  nationality: string;
+  craft?: string;
+}
+
+export interface CrewInSpaceResponse {
+  meta: FeedMeta;
+  total: number;
+  crew: AstronautRecord[];
+}
+
+export interface LiveAlertBanner {
+  id: string;
+  severity: 'watch' | 'warning' | 'emergency';
+  kind: 'earthquake' | 'solar' | 'asteroid' | 'launch' | 'event';
+  title: string;
+  subtitle: string;
+  metric: string;
+  source: string;
+  timestamp: number;
+  lat?: number;
+  lon?: number;
+  distance?: number;
+}
+
 export interface OverviewResponse {
   serverTime: number;
   earthquakes: EarthquakesResponse;
@@ -121,6 +201,10 @@ export interface OverviewResponse {
   weather: WeatherResponse;
   naturalEvents: NaturalEventsResponse;
   maritime: FeedMeta;
+  spaceWeather?: SpaceWeatherData;
+  asteroids?: AsteroidsResponse;
+  launches?: LaunchesResponse;
+  crew?: CrewInSpaceResponse;
 }
 
 export type LayerKey = 'flights' | 'satellites' | 'earthquakes' | 'weather';
@@ -151,7 +235,8 @@ export type SelectedEntity =
   | { kind: 'flight'; data: AircraftRecord }
   | { kind: 'satellite'; data: SatelliteLivePosition }
   | { kind: 'weather'; data: WeatherStation }
-  | { kind: 'event'; data: NaturalEvent };
+  | { kind: 'event'; data: NaturalEvent }
+  | { kind: 'launch'; data: RocketLaunch };
 
 export interface TargetFocusMarker {
   lat: number;
@@ -164,7 +249,16 @@ export interface TargetFocusMarker {
 
 export interface BroadcastSpotlight {
   id: string;
-  kind: 'global' | 'earthquake' | 'satellite' | 'flight' | 'event' | 'weather';
+  kind:
+    | 'global'
+    | 'earthquake'
+    | 'satellite'
+    | 'flight'
+    | 'event'
+    | 'weather'
+    | 'solar'
+    | 'asteroid'
+    | 'launch';
   categoryLabel: string;
   title: string;
   subtitle: string;

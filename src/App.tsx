@@ -5,10 +5,12 @@ import BroadcastHeader from './components/BroadcastHeader.tsx';
 import LeftIntelRail from './components/LeftIntelRail.tsx';
 import RightIntelRail from './components/RightIntelRail.tsx';
 import SpotlightBanner from './components/SpotlightBanner.tsx';
+import AlertBanner from './components/AlertBanner.tsx';
 import type {
   ActiveFocusFilter,
   BroadcastSpotlight,
   LayerVisibility,
+  LiveAlertBanner,
   OverviewResponse,
   SatelliteLivePosition,
   SelectedEntity,
@@ -17,6 +19,8 @@ import type {
 import { formatRelativeTime } from './scene/geo.ts';
 import { formatUpdatedUtc } from './scene/feedHealth.ts';
 import { fetchDirectOverview } from './services/directTelemetry.ts';
+import { soundEngine, type AudioSettings } from './audio/soundEngine.ts';
+import { describeEarthLocation } from './scene/geoLookup.ts';
 
 const SPOTLIGHT_DURATION_MS = 11_000;
 const IDLE_RESUME_MS = 18_000;
@@ -55,6 +59,25 @@ export default function App() {
   const [selectedEntity, setSelectedEntity] = useState<SelectedEntity | null>(null);
   const [liveIss, setLiveIss] = useState<SatelliteLivePosition | null>(null);
   const [liveSatCount, setLiveSatCount] = useState(0);
+  const [audioSettings, setAudioSettings] = useState<AudioSettings>(() =>
+    soundEngine.getSettings()
+  );
+  const [activeAlert, setActiveAlert] = useState<LiveAlertBanner | null>(null);
+  const seenQuakeIds = useRef<Set<string>>(new Set());
+  const seenAlertIds = useRef<Set<string>>(new Set());
+  const firstLoadDone = useRef(false);
+
+  useEffect(() => {
+    const unsub = soundEngine.subscribe(setAudioSettings);
+    const unlock = () => soundEngine.unlockIfEnabled();
+    window.addEventListener('pointerdown', unlock, { once: true });
+    window.addEventListener('keydown', unlock, { once: true });
+    return () => {
+      unsub();
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+    };
+  }, []);
 
   const flyTo = useCallback(
     (lat: number, lon: number, distance = 3.25, followIss = false) => {
@@ -62,6 +85,140 @@ export default function App() {
       setCameraRequest({ id: camReqCounter.current, lat, lon, distance, followIss });
     },
     []
+  );
+
+  const triggerAlert = useCallback(
+    (alert: LiveAlertBanner, autoFocus = true) => {
+      if (seenAlertIds.current.has(alert.id)) return;
+      seenAlertIds.current.add(alert.id);
+      setActiveAlert(alert);
+      soundEngine.playEmergencySiren(alert.severity);
+      if (autoFocus && typeof alert.lat === 'number' && typeof alert.lon === 'number') {
+        flyTo(alert.lat, alert.lon, alert.distance ?? 2.8, false);
+      }
+    },
+    [flyTo]
+  );
+
+  const applyOverview = useCallback(
+    (data: OverviewResponse) => {
+      const eqList = data.earthquakes.events ?? [];
+      if (firstLoadDone.current) {
+        const freshMajor = eqList.find(
+          (q) => q.magnitude >= 5.0 && !seenQuakeIds.current.has(q.id)
+        );
+        if (freshMajor) {
+          triggerAlert({
+            id: `eq-alert-${freshMajor.id}`,
+            severity: freshMajor.magnitude >= 6.0 ? 'emergency' : 'warning',
+            kind: 'earthquake',
+            title: freshMajor.place,
+            subtitle: freshMajor.tsunami
+              ? 'Tsunami watch issued · Immediate seismic alert'
+              : `Depth ${freshMajor.depthKm.toFixed(1)} km · New USGS seismic report`,
+            metric: `M ${freshMajor.magnitude.toFixed(1)}`,
+            source: 'USGS Earthquake Hazards Program',
+            timestamp: Date.now(),
+            lat: freshMajor.lat,
+            lon: freshMajor.lon,
+            distance: 2.7,
+          });
+        } else {
+          const freshModerate = eqList.find(
+            (q) => q.magnitude >= 4.0 && !seenQuakeIds.current.has(q.id)
+          );
+          if (freshModerate) {
+            soundEngine.playEarthquakeAlert(freshModerate.magnitude);
+          }
+        }
+      }
+      for (const q of eqList) seenQuakeIds.current.add(q.id);
+
+      // Check real NOAA Solar Storm / Aurora / Flare alerts
+      const sw = data.spaceWeather;
+      if (sw && sw.meta.status === 'live') {
+        if (sw.kpIndex >= 5.0) {
+          const bucket = sw.observedAt ?? new Date().toISOString().slice(0, 13);
+          triggerAlert(
+            {
+              id: `solar-kp-${bucket}`,
+              severity: sw.kpIndex >= 7.0 ? 'emergency' : 'warning',
+              kind: 'solar',
+              title: `${sw.stormLevel} Geomagnetic Storm`,
+              subtitle: `Aurora ovals active · Solar wind ${sw.solarWindSpeedKms ?? '—'} km/s`,
+              metric: `Kp ${sw.kpIndex.toFixed(1)}`,
+              source: 'NOAA SWPC',
+              timestamp: Date.now(),
+              lat: 68,
+              lon: -18,
+              distance: 3.3,
+            },
+            firstLoadDone.current
+          );
+        } else if (sw.xrayClass.startsWith('M') || sw.xrayClass.startsWith('X')) {
+          const bucket = sw.observedAt ?? new Date().toISOString().slice(0, 13);
+          triggerAlert(
+            {
+              id: `solar-flare-${sw.xrayClass}-${bucket}`,
+              severity: sw.xrayClass.startsWith('X') ? 'emergency' : 'warning',
+              kind: 'solar',
+              title: `Class ${sw.xrayClass} Solar Flare Detected`,
+              subtitle: 'Elevated X-ray flux monitored by GOES-18',
+              metric: sw.xrayClass,
+              source: 'NOAA SWPC / GOES',
+              timestamp: Date.now(),
+            },
+            false
+          );
+        }
+      }
+
+      // Check real potentially hazardous asteroid within 5 Lunar Distances
+      const neo = data.asteroids?.closest;
+      if (neo && neo.hazardous && neo.lunarDistances <= 5.0) {
+        triggerAlert(
+          {
+            id: `neo-${neo.id}`,
+            severity: 'warning',
+            kind: 'asteroid',
+            title: `Close Asteroid Approach: ${neo.name}`,
+            subtitle: `Passing at ${neo.velocityKmh.toLocaleString()} km/h (${neo.approachTimeUtc})`,
+            metric: `${neo.lunarDistances.toFixed(2)} LD`,
+            source: data.asteroids?.meta.source ?? 'NASA/JPL',
+            timestamp: Date.now(),
+          },
+          false
+        );
+      }
+
+      // Check imminent rocket launch (< 10 minutes to T-0)
+      const nextL = data.launches?.nextLaunch;
+      if (nextL?.net) {
+        const msLeft = Date.parse(nextL.net) - Date.now();
+        if (msLeft > 0 && msLeft <= 10 * 60_000) {
+          triggerAlert(
+            {
+              id: `launch-soon-${nextL.id}`,
+              severity: 'watch',
+              kind: 'launch',
+              title: `Imminent Launch: ${nextL.name}`,
+              subtitle: `${nextL.provider} · ${nextL.locationName}`,
+              metric: `T-${Math.max(1, Math.round(msLeft / 60_000))}m`,
+              source: 'Launch Library 2',
+              timestamp: Date.now(),
+              lat: nextL.lat,
+              lon: nextL.lon,
+              distance: 2.65,
+            },
+            firstLoadDone.current
+          );
+        }
+      }
+
+      firstLoadDone.current = true;
+      setOverview(data);
+    },
+    [triggerAlert]
   );
 
   // Self-healing live polling suitable for unattended 24/7 streaming.
@@ -74,15 +231,15 @@ export default function App() {
       const contentType = res.headers.get('content-type') ?? '';
       if (res.ok && contentType.includes('application/json')) {
         const data = (await res.json()) as OverviewResponse;
-        setOverview(data);
+        applyOverview(data);
         return;
       }
       const directData = await fetchDirectOverview();
-      setOverview(directData);
+      applyOverview(directData);
     } catch {
       try {
         const directData = await fetchDirectOverview();
-        setOverview(directData);
+        applyOverview(directData);
       } catch {
         // Keep last verified live state silently during brief network blips
       }
@@ -90,7 +247,7 @@ export default function App() {
       setLoading(false);
       setRefreshing(false);
     }
-  }, []);
+  }, [applyOverview]);
 
   useEffect(() => {
     fetchAll(false);
@@ -154,18 +311,20 @@ export default function App() {
       layerBias: 'all',
     });
 
-    // 2. Live International Space Station Track
+    // 2. Live International Space Station Track with Real Country/Ocean Overflight
     if (liveIss) {
+      const issOver = describeEarthLocation(liveIss.lat, liveIss.lon);
       items.push({
         id: 'iss',
         kind: 'satellite',
-        categoryLabel: 'Orbital Tracking · Live Pass',
-        title: 'International Space Station (ZARYA)',
-        subtitle: 'NORAD 25544 · Real-time SGP4 propagation',
+        categoryLabel: `ISS Live Overflight · Over ${issOver}`,
+        title: `ISS Flying Over ${issOver}`,
+        subtitle: `NORAD 25544 · ${overview?.crew?.total ? `${overview.crew.total} astronauts in space` : 'Real-time SGP4 propagation'}`,
         primaryMetricLabel: 'Altitude',
         primaryMetricValue: `${liveIss.altitudeKm.toFixed(1)} km`,
         stats: [
           { label: 'Velocity', value: `${liveIss.velocityKmh.toLocaleString()} km/h` },
+          { label: 'Crew', value: overview?.crew?.total ? `${overview.crew.total}` : '—' },
           { label: 'TLE Updated', value: formatUpdatedUtc(overview?.satellites.meta.updatedAt) },
         ],
         source: overview?.satellites.meta.source ?? 'NORAD TLE Catalog',
@@ -174,6 +333,90 @@ export default function App() {
         distance: 2.95,
         accentColor: '#38bdf8',
         followIss: true,
+        layerBias: 'all',
+      });
+    }
+
+    // 2b. Live NOAA Solar Storm & Polar Aurora Monitor
+    const sw = overview?.spaceWeather;
+    if (sw && sw.meta.status === 'live') {
+      items.push({
+        id: 'solar',
+        kind: 'solar',
+        categoryLabel: 'Space Weather & Polar Aurora Monitor',
+        title: sw.auroraVisible
+          ? `Aurora Active · ${sw.stormLevel} Geomagnetic Storm`
+          : `Magnetosphere Status · ${sw.stormLevel}`,
+        subtitle: `Solar wind ${sw.solarWindSpeedKms ?? '—'} km/s · X-ray flux class ${sw.xrayClass}`,
+        primaryMetricLabel: 'Kp Index',
+        primaryMetricValue: sw.kpIndex.toFixed(1),
+        stats: [
+          { label: 'Wind', value: sw.solarWindSpeedKms ? `${sw.solarWindSpeedKms} km/s` : '—' },
+          { label: 'Bz IMF', value: sw.imfBzNt !== null ? `${sw.imfBzNt} nT` : '—' },
+          { label: 'Flare', value: sw.xrayClass },
+        ],
+        source: sw.meta.source,
+        lat: 68,
+        lon: -20,
+        distance: 3.35,
+        accentColor: sw.auroraVisible ? '#34d399' : '#60a5fa',
+        layerBias: 'all',
+      });
+    }
+
+    // 2c. Closest Near-Earth Asteroid Passing Earth
+    const neo = overview?.asteroids?.closest;
+    if (neo) {
+      items.push({
+        id: 'asteroid',
+        kind: 'asteroid',
+        categoryLabel: neo.hazardous
+          ? 'Potentially Hazardous Near-Earth Asteroid'
+          : 'Near-Earth Asteroid Flyby',
+        title: `Asteroid ${neo.name}`,
+        subtitle: `Closest approach ${neo.approachTimeUtc} · ${neo.distanceKm.toLocaleString()} km`,
+        primaryMetricLabel: 'Miss Distance',
+        primaryMetricValue: `${neo.lunarDistances.toFixed(2)} LD`,
+        stats: [
+          { label: 'Speed', value: `${neo.velocityKmh.toLocaleString()} km/h` },
+          {
+            label: 'Size',
+            value:
+              neo.diameterMinM && neo.diameterMaxM
+                ? `${neo.diameterMinM}–${neo.diameterMaxM} m`
+                : '—',
+          },
+          { label: 'Tracked', value: `${overview?.asteroids?.totalToday ?? 0}` },
+        ],
+        source: overview?.asteroids?.meta.source ?? 'NASA/JPL',
+        lat: 15,
+        lon: -40,
+        distance: 4.35,
+        accentColor: neo.hazardous ? '#fb7185' : '#fbbf24',
+        layerBias: 'all',
+      });
+    }
+
+    // 2d. Next Upcoming Rocket Launch
+    const launch = overview?.launches?.nextLaunch;
+    if (launch) {
+      items.push({
+        id: `launch-${launch.id}`,
+        kind: 'launch',
+        categoryLabel: `Next Rocket Launch · ${launch.status}`,
+        title: launch.name,
+        subtitle: `${launch.provider} · ${launch.locationName}`,
+        primaryMetricLabel: 'Launch Window',
+        primaryMetricValue: new Date(launch.net).toISOString().slice(11, 16) + ' UTC',
+        stats: [
+          { label: 'Pad', value: launch.padName },
+          { label: 'Date', value: new Date(launch.net).toISOString().slice(0, 10) },
+        ],
+        source: 'Launch Library 2 (Space Devs)',
+        lat: launch.lat,
+        lon: launch.lon,
+        distance: 2.8,
+        accentColor: '#fb923c',
         layerBias: 'all',
       });
     }
@@ -323,7 +566,7 @@ export default function App() {
   const safeIndex = spotlightIndex % Math.max(1, spotlights.length);
   const activeSpotlight = spotlights[safeIndex];
 
-  // Camera smoothly glides whenever spotlight advances while autoTour is running
+  // Camera smoothly glides & plays contextual SFX whenever spotlight advances while autoTour is running
   useEffect(() => {
     if (!autoTour || tourPaused || !activeSpotlight) return;
     flyTo(
@@ -332,6 +575,7 @@ export default function App() {
       activeSpotlight.distance,
       Boolean(activeSpotlight.followIss)
     );
+    soundEngine.playForKind(activeSpotlight.kind);
   }, [safeIndex, autoTour, tourPaused]); // fire cleanly on chapter advance
 
   // Automatic 24/7 spotlight progression loop
@@ -368,6 +612,7 @@ export default function App() {
   }, []);
 
   const handleSelectFocus = useCallback((filter: ActiveFocusFilter) => {
+    soundEngine.playUiClick();
     setFocusFilter(filter);
     setSelectedEntity(null);
     setLayers((prev) => ({
@@ -380,6 +625,7 @@ export default function App() {
   }, []);
 
   const handleToggleLayer = useCallback((key: keyof LayerVisibility) => {
+    soundEngine.playUiClick();
     setLayers((prev) => ({ ...prev, [key]: !prev[key] }));
   }, []);
 
@@ -393,6 +639,10 @@ export default function App() {
     ) => {
       setSelectedEntity(entity);
       flyTo(lat, lon, distance, followIss);
+      soundEngine.playForKind(
+        entity.kind,
+        entity.kind === 'earthquake' ? entity.data.magnitude : undefined
+      );
       handleUserInteract();
     },
     [flyTo, handleUserInteract]
@@ -406,6 +656,7 @@ export default function App() {
         setSpotlightIndex(idx);
         const s = spotlights[idx];
         flyTo(s.lat, s.lon, s.distance, Boolean(s.followIss));
+        soundEngine.playForKind(s.kind);
       }
     },
     [spotlights, flyTo]
@@ -430,6 +681,9 @@ export default function App() {
       }
       if (selectedEntity.kind === 'weather') {
         return { lat: selectedEntity.data.lat, lon: selectedEntity.data.lon, color: '#34d399' };
+      }
+      if (selectedEntity.kind === 'launch') {
+        return { lat: selectedEntity.data.lat, lon: selectedEntity.data.lon, color: '#fb923c' };
       }
       return { lat: selectedEntity.data.lat, lon: selectedEntity.data.lon, color: '#2dd4bf' };
     }
@@ -467,6 +721,8 @@ export default function App() {
         setSpotlightIndex(0);
         setSelectedEntity(null);
         flyTo(20, -15, 4.18, false);
+      } else if (e.code === 'KeyM') {
+        soundEngine.toggleEnabled();
       } else if (e.code === 'Escape') {
         if (selectedEntity) setSelectedEntity(null);
         else if (cleanUi) setCleanUi(false);
@@ -498,6 +754,8 @@ export default function App() {
         onUserInteract={handleUserInteract}
         onIssUpdate={setLiveIss}
         onSatCountUpdate={setLiveSatCount}
+        kpIndex={overview?.spaceWeather?.kpIndex ?? 0}
+        nextLaunch={overview?.launches?.nextLaunch ?? null}
       />
 
       {/* Subtle cinematic vignette */}
@@ -509,6 +767,19 @@ export default function App() {
             'radial-gradient(circle at 50% 48%, rgba(3,5,10,0) 54%, rgba(3,5,10,0.52) 100%)',
         }}
       />
+
+      {/* Live Breaking Alert Takeover Banner */}
+      {activeAlert && !cleanUi && (
+        <AlertBanner
+          alert={activeAlert}
+          onFocus={(al) => {
+            if (typeof al.lat === 'number' && typeof al.lon === 'number') {
+              flyTo(al.lat, al.lon, al.distance ?? 2.7, false);
+            }
+          }}
+          onDismiss={() => setActiveAlert(null)}
+        />
+      )}
 
       {/* Full 24/7 Broadcast Intelligence Interface */}
       {!cleanUi && (
@@ -529,6 +800,9 @@ export default function App() {
             onHideUi={() => setCleanUi(true)}
             refreshing={refreshing}
             onRefresh={() => fetchAll(true)}
+            audioSettings={audioSettings}
+            onToggleAudio={() => soundEngine.toggleEnabled()}
+            onUpdateAudio={(partial) => soundEngine.updateSettings(partial)}
           />
 
           <LeftIntelRail

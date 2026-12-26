@@ -12,6 +12,12 @@ import type {
   WeatherResponse,
   WeatherStation,
 } from '../types/worldtrack.ts';
+import {
+  fetchAsteroidsDirect,
+  fetchCrewDirect,
+  fetchLaunchesDirect,
+  fetchSpaceWeatherDirect,
+} from './spaceTelemetry.ts';
 
 // Used only when /api/overview is unavailable (e.g. static GitHub Pages hosting).
 // Fetches the same real, CORS-enabled public HTTPS endpoints without mock data.
@@ -429,26 +435,93 @@ async function fetchNaturalEventsDirect(): Promise<NaturalEventsResponse> {
   }
 }
 
-export async function fetchDirectOverview(): Promise<OverviewResponse> {
-  const [earthquakes, satellites, weather, naturalEvents] = await Promise.all([
-    fetchEarthquakesDirect(),
-    fetchSatellitesDirect(),
-    fetchWeatherDirect(),
-    fetchNaturalEventsDirect(),
-  ]);
+const LIVE_FLIGHTS_SNAPSHOT_URL =
+  'https://raw.githubusercontent.com/cartoonaura69-ctrl/WorldTracker/live-data/flights.json';
+const FLIGHTS_STALE_AFTER_MS = 25 * 60 * 1000;
 
-  const flights: FlightsResponse = {
+async function fetchFlightsDirect(): Promise<FlightsResponse> {
+  const customProxyUrl = (import.meta.env.VITE_FLIGHTS_PROXY_URL as string | undefined)?.trim();
+  const candidates = [
+    ...(customProxyUrl ? [customProxyUrl] : []),
+    `${LIVE_FLIGHTS_SNAPSHOT_URL}?t=${Math.floor(Date.now() / 60_000)}`,
+  ];
+
+  for (const url of candidates) {
+    try {
+      const data = await fetchJson(url, 8000);
+      const parsed = data as Partial<FlightsResponse> | null;
+      if (
+        !parsed ||
+        !Array.isArray(parsed.aircraft) ||
+        parsed.aircraft.length === 0 ||
+        !parsed.meta
+      ) {
+        continue;
+      }
+      const updatedAt =
+        typeof parsed.meta.updatedAt === 'number' && Number.isFinite(parsed.meta.updatedAt)
+          ? parsed.meta.updatedAt
+          : Date.now();
+      const isStale = Date.now() - updatedAt > FLIGHTS_STALE_AFTER_MS;
+
+      return {
+        meta: {
+          status: isStale ? 'cached' : 'live',
+          source:
+            typeof parsed.meta.source === 'string' && parsed.meta.source.trim()
+              ? parsed.meta.source
+              : 'ADSB.fi & ADSB.lol (12-corridor sync)',
+          updatedAt,
+          message: parsed.meta.message,
+        },
+        totalReported:
+          typeof parsed.totalReported === 'number' && parsed.totalReported > 0
+            ? parsed.totalReported
+            : parsed.aircraft.length,
+        displayedCount: parsed.aircraft.length,
+        aircraft: parsed.aircraft,
+      };
+    } catch {
+      // try next candidate
+    }
+  }
+
+  return {
     meta: {
       status: 'unavailable',
-      source: 'ADSB.lol & adsb.fi (requires backend proxy)',
+      source: 'ADSB.fi & ADSB.lol (12-corridor sync)',
       updatedAt: null,
       message:
-        'Live ADS-B flight feeds block direct browser requests on static hosting (CORS). Deploy the WORLDTRACK Node server for live aircraft tracking.',
+        'Live ADS-B snapshot branch (live-data) has not synced yet. Run "Update Live Flights Snapshot" in GitHub Actions.',
     },
     totalReported: 0,
     displayedCount: 0,
     aircraft: [],
   };
+}
+
+export async function fetchDirectOverview(): Promise<OverviewResponse> {
+  const [
+    earthquakes,
+    flights,
+    satellites,
+    weather,
+    naturalEvents,
+    spaceWeather,
+    asteroids,
+    launches,
+    crew,
+  ] = await Promise.all([
+    fetchEarthquakesDirect(),
+    fetchFlightsDirect(),
+    fetchSatellitesDirect(),
+    fetchWeatherDirect(),
+    fetchNaturalEventsDirect(),
+    fetchSpaceWeatherDirect(),
+    fetchAsteroidsDirect(),
+    fetchLaunchesDirect(),
+    fetchCrewDirect(),
+  ]);
 
   const maritime: FeedMeta = {
     status: 'unavailable',
@@ -465,5 +538,9 @@ export async function fetchDirectOverview(): Promise<OverviewResponse> {
     weather,
     naturalEvents,
     maritime,
+    spaceWeather,
+    asteroids,
+    launches,
+    crew,
   };
 }

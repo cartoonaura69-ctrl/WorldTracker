@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Activity, AlertTriangle, Orbit, X } from 'lucide-react';
+import { Activity, AlertTriangle, Orbit, Rocket, Sparkles, Users, X } from 'lucide-react';
 import type {
   OverviewResponse,
   SatelliteLivePosition,
@@ -7,6 +7,7 @@ import type {
 } from '../types/worldtrack.ts';
 import { formatCoord, formatRelativeTime } from '../scene/geo.ts';
 import { evaluateFeedHealth } from '../scene/feedHealth.ts';
+import { describeEarthLocation } from '../scene/geoLookup.ts';
 
 interface RightIntelRailProps {
   overview: OverviewResponse | null;
@@ -48,9 +49,34 @@ export default function RightIntelRail({
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
-    const id = window.setInterval(() => setNowMs(Date.now()), 5000);
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, []);
+
+  const issRegion = useMemo(
+    () => (iss ? describeEarthLocation(iss.lat, iss.lon) : null),
+    [iss?.lat.toFixed(1), iss?.lon.toFixed(1)]
+  );
+
+  const nextLaunch = overview?.launches?.nextLaunch ?? null;
+  const launchCountdown = useMemo(() => {
+    if (!nextLaunch?.net) return null;
+    const target = Date.parse(nextLaunch.net);
+    if (!Number.isFinite(target)) return null;
+    const diffSec = Math.round((target - nowMs) / 1000);
+    const abs = Math.abs(diffSec);
+    const days = Math.floor(abs / 86400);
+    const hrs = Math.floor((abs % 86400) / 3600);
+    const mins = Math.floor((abs % 3600) / 60);
+    const secs = abs % 60;
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const prefix = diffSec >= 0 ? 'T-' : 'T+';
+    return days > 0 ? `${prefix}${days}d ${pad(hrs)}:${pad(mins)}` : `${prefix}${pad(hrs)}:${pad(mins)}:${pad(secs)}`;
+  }, [nextLaunch?.net, nowMs]);
+
+  const sw = overview?.spaceWeather;
+  const neo = overview?.asteroids?.closest;
+  const crewTotal = overview?.crew?.total ?? 0;
 
   const satHealth = evaluateFeedHealth(
     overview?.satellites.meta,
@@ -181,8 +207,13 @@ export default function RightIntelRail({
                 {iss.velocityKmh.toLocaleString()} km/h
               </span>
             </div>
-            <div className="mt-1 font-mono text-[11px] text-slate-300 tabular-nums">
-              {formatCoord(iss.lat, iss.lon)}
+            <div className="mt-1 flex items-center justify-between gap-2 text-[11px]">
+              <span className="truncate font-medium text-emerald-300">
+                Over: {issRegion ?? 'Computing...'}
+              </span>
+              <span className="font-mono text-[10px] text-slate-400 tabular-nums shrink-0">
+                {formatCoord(iss.lat, iss.lon)}
+              </span>
             </div>
           </>
         ) : (
@@ -192,10 +223,117 @@ export default function RightIntelRail({
               : 'Acquiring SGP4 orbital elements...'}
           </div>
         )}
-        <div className="mt-1.5 pt-1.5 border-t border-white/8 font-mono text-[10px] text-slate-500 tabular-nums truncate">
-          Updated: {satHealth.updatedUtc} · {overview?.satellites.meta.source ?? 'NORAD TLE'}
+        <div className="mt-1.5 pt-1.5 border-t border-white/8 flex items-center justify-between gap-2 font-mono text-[10px] text-slate-500 tabular-nums">
+          <span className="truncate">Updated: {satHealth.updatedUtc}</span>
+          {crewTotal > 0 && (
+            <span className="flex items-center gap-1 text-sky-300 shrink-0">
+              <Users className="h-3 w-3" />
+              {crewTotal} in space
+            </span>
+          )}
         </div>
       </button>
+
+      {/* 1b. Space Weather, Aurora, Asteroid & Next Rocket Launch Compact Intel */}
+      <div className="wt-panel rounded-xl px-3.5 py-2 space-y-2 shrink-0">
+        {/* Solar Storm / Aurora */}
+        <button
+          type="button"
+          onClick={() => onJumpToSpotlight('solar')}
+          className="w-full text-left hover:opacity-90 transition-opacity cursor-pointer"
+        >
+          <div className="flex items-center justify-between text-[10px]">
+            <span className="flex items-center gap-1 font-medium text-emerald-300">
+              <Sparkles className="h-3 w-3" />
+              <span>Solar &amp; Aurora · NOAA</span>
+            </span>
+            <span
+              className={`font-medium ${
+                sw?.auroraVisible
+                  ? 'text-emerald-300'
+                  : (sw?.kpIndex ?? 0) >= 3.67
+                  ? 'text-amber-300'
+                  : 'text-slate-400'
+              }`}
+            >
+              {sw ? sw.stormLevel : 'Loading...'}
+            </span>
+          </div>
+          <div className="mt-0.5 flex items-baseline justify-between gap-2 font-mono text-[11px] tabular-nums">
+            <span className="text-white font-semibold">
+              Kp {sw ? sw.kpIndex.toFixed(1) : '—'}
+            </span>
+            <span className="text-slate-300">
+              Wind {sw?.solarWindSpeedKms ? `${sw.solarWindSpeedKms} km/s` : '—'}
+            </span>
+            <span className="text-amber-200">
+              Flare {sw?.xrayClass ?? '—'}
+            </span>
+          </div>
+        </button>
+
+        {/* Nearest Asteroid Today */}
+        <div className="pt-1.5 border-t border-white/8">
+          <button
+            type="button"
+            onClick={() => onJumpToSpotlight('asteroid')}
+            className="w-full text-left hover:opacity-90 transition-opacity cursor-pointer"
+          >
+            <div className="flex items-center justify-between text-[10px]">
+              <span className="text-amber-300 font-medium">Closest Asteroid</span>
+              <span
+                className={`font-mono tabular-nums ${
+                  neo?.hazardous ? 'text-rose-300 font-semibold' : 'text-slate-300'
+                }`}
+              >
+                {neo ? `${neo.lunarDistances.toFixed(2)} LD` : '—'}
+              </span>
+            </div>
+            <div className="mt-0.5 flex items-baseline justify-between gap-2 text-[11px]">
+              <span className="text-white font-medium truncate">
+                {neo ? neo.name : 'Querying NASA / JPL...'}
+              </span>
+              {neo && (
+                <span className="font-mono text-[10px] text-slate-400 tabular-nums shrink-0">
+                  {Math.round(neo.velocityKmh / 1000)}k km/h
+                </span>
+              )}
+            </div>
+          </button>
+        </div>
+
+        {/* Next Rocket Launch Countdown */}
+        {nextLaunch && (
+          <div className="pt-1.5 border-t border-white/8">
+            <button
+              type="button"
+              onClick={() => {
+                onJumpToSpotlight(`launch-${nextLaunch.id}`);
+                onInspect(
+                  { kind: 'launch', data: nextLaunch },
+                  nextLaunch.lat,
+                  nextLaunch.lon,
+                  2.6
+                );
+              }}
+              className="w-full text-left hover:opacity-90 transition-opacity cursor-pointer"
+            >
+              <div className="flex items-center justify-between text-[10px]">
+                <span className="flex items-center gap-1 text-orange-300 font-medium">
+                  <Rocket className="h-3 w-3" />
+                  <span>Next Launch · {nextLaunch.status}</span>
+                </span>
+                <span className="font-mono font-semibold text-orange-200 tabular-nums">
+                  {launchCountdown ?? '—'}
+                </span>
+              </div>
+              <div className="mt-0.5 text-[11px] text-white font-medium truncate">
+                {nextLaunch.name}
+              </div>
+            </button>
+          </div>
+        )}
+      </div>
 
       {/* 2. Optional User-Selected Marker Inspector */}
       {selected && (
@@ -207,6 +345,7 @@ export default function RightIntelRail({
               {selected.kind === 'satellite' && 'NORAD Satellite'}
               {selected.kind === 'weather' && 'Open-Meteo Station'}
               {selected.kind === 'event' && 'NASA EONET Event'}
+              {selected.kind === 'launch' && 'Upcoming Rocket Launch'}
             </span>
             <button
               type="button"
@@ -267,6 +406,19 @@ export default function RightIntelRail({
               </div>
               <div className="mt-0.5 text-[10px] text-slate-400">
                 {selected.data.category} · NASA EONET
+              </div>
+            </div>
+          )}
+          {selected.kind === 'launch' && (
+            <div className="mt-1">
+              <div className="text-sm font-semibold text-orange-200 leading-snug">
+                {selected.data.name}
+              </div>
+              <div className="mt-0.5 text-[10px] text-slate-400 truncate">
+                {selected.data.provider} · {selected.data.locationName}
+              </div>
+              <div className="mt-0.5 font-mono text-[10px] text-orange-300 tabular-nums">
+                {launchCountdown ?? selected.data.net}
               </div>
             </div>
           )}
